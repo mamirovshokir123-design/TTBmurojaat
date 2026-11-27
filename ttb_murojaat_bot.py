@@ -3,22 +3,39 @@ import re
 import sqlite3
 import logging
 import asyncio
+from io import BytesIO
 from datetime import datetime
+from openpyxl import Workbook
+from openpyxl.styles import Font, PatternFill, Alignment
 from telegram import Update, ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove
 from telegram.ext import (Application, CommandHandler, MessageHandler, ConversationHandler,
                           ContextTypes, filters)
 
 # Set these in Windows CMD before starting the bot:
 # set "BOT_TOKEN=YOUR_NEW_TOKEN"
-# set "ADMIN_CHAT_IDS=33001188,1164842587,393545535,685678037,5183129765"
+# Railway Variables:
+# BOT_TOKEN=...
+# ADMIN_CHAT_IDS=5183129765
+# STATS_CHAT_IDS=33001188,1164842587,393545535,685678037,5183129765
+# NOTIFY_CHAT_IDS=33001188,1164842587,393545535,685678037,5183129765
 TOKEN = os.environ.get("BOT_TOKEN", "").strip()
-ADMIN_IDS = [int(x.strip()) for x in os.environ.get(
-    "ADMIN_CHAT_IDS", "33001188,1164842587,393545535,685678037,5183129765"
+ADMIN_IDS = [int(x.strip()) for x in os.environ.get("ADMIN_CHAT_IDS", "5183129765").split(",") if x.strip()]
+STATS_IDS = [int(x.strip()) for x in os.environ.get(
+    "STATS_CHAT_IDS", "33001188,1164842587,393545535,685678037,5183129765"
+).split(",") if x.strip()]
+NOTIFY_IDS = [int(x.strip()) for x in os.environ.get(
+    "NOTIFY_CHAT_IDS", "33001188,1164842587,393545535,685678037,5183129765"
 ).split(",") if x.strip()]
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ttb_murojaatlar.db")
 
 NAME, PHONE, CATEGORY, FACILITY, DETAILS, ATTACHMENT, CONFIRM = range(7)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+
+def main_menu_for(user_id):
+    rows = [["✍️ Murojaat yuborish"], ["🔎 Murojaat holatini tekshirish"], ["☎️ Bog'lanish"]]
+    if user_id in STATS_IDS:
+        rows.append(["📊 Statistika", "📥 Excel hisobot"])
+    return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
 MAIN_MENU = ReplyKeyboardMarkup(
     [["✍️ Murojaat yuborish"], ["🔎 Murojaat holatini tekshirish"], ["☎️ Bog'lanish"]],
@@ -74,12 +91,59 @@ def update_complaint_status(ticket, new_status):
         return cur.rowcount > 0
 
 
+def get_statistics():
+    with db_connect() as conn:
+        total = conn.execute("SELECT COUNT(*) FROM complaints").fetchone()[0]
+        statuses = conn.execute("SELECT status, COUNT(*) FROM complaints GROUP BY status").fetchall()
+        categories = conn.execute("SELECT category, COUNT(*) FROM complaints GROUP BY category ORDER BY COUNT(*) DESC").fetchall()
+        recent = conn.execute("SELECT ticket, created_at, name, phone, category, facility, details, status, updated_at FROM complaints ORDER BY created_at DESC").fetchall()
+    return total, dict(statuses), categories, recent
+
+
+def build_excel_report():
+    total, statuses, categories, records = get_statistics()
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Umumiy statistika"
+    ws.append(["Ko'rsatkich", "Soni"])
+    ws.append(["Jami murojaatlar", total])
+    for status in ["Qabul qilindi", "Jarayonda", "Hal etildi"]:
+        ws.append([status, statuses.get(status, 0)])
+    ws.append([])
+    ws.append(["Murojaat yo'nalishi", "Soni"])
+    for category, count in categories:
+        ws.append([category, count])
+    detail = wb.create_sheet("Murojaatlar")
+    headers = ["Murojaat ID", "Sana", "F.I.Sh.", "Telefon", "Yo'nalish", "Muassasa", "Mazmuni", "Holati", "Oxirgi yangilanish"]
+    detail.append(headers)
+    for row in records:
+        detail.append(list(row))
+    for sheet in wb.worksheets:
+        sheet.freeze_panes = "A2"
+        sheet.auto_filter.ref = sheet.dimensions
+        for cell in sheet[1]:
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = PatternFill("solid", fgColor="1F4E78")
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        for column in sheet.columns:
+            letter = column[0].column_letter
+            max_len = max((len(str(c.value or "")) for c in column), default=10)
+            sheet.column_dimensions[letter].width = min(max(max_len + 2, 14), 45)
+        for row in sheet.iter_rows():
+            for cell in row:
+                cell.alignment = Alignment(vertical="top", wrap_text=True)
+    output = BytesIO()
+    wb.save(output)
+    output.seek(0)
+    return output
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.pop("awaiting_ticket", None)
     await update.message.reply_text(
         "🏥 Sherobod tuman tibbiyot birlashmasining murojaat botiga xush kelibsiz!\n\n"
         "Murojaat yuborish, murojaat holatini tekshirish yoki aloqa ma'lumotlarini ko'rish uchun menyudan tanlang.",
-        reply_markup=MAIN_MENU)
+        reply_markup=main_menu_for(update.effective_user.id))
     return ConversationHandler.END
 
 
@@ -152,7 +216,7 @@ async def attachment_step(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def confirm_step(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.message.text == "❌ Bekor qilish":
         context.user_data.clear()
-        await update.message.reply_text("Murojaat bekor qilindi.", reply_markup=MAIN_MENU)
+        await update.message.reply_text("Murojaat bekor qilindi.", reply_markup=main_menu_for(update.effective_user.id))
         return ConversationHandler.END
     if update.message.text != "✅ Yuborish":
         await update.message.reply_text("‘Yuborish’ yoki ‘Bekor qilish’ni tanlang.")
@@ -181,22 +245,22 @@ async def confirm_step(update: Update, context: ContextTypes.DEFAULT_TYPE):
             elif kind == 'video':
                 await context.bot.send_video(chat_id=admin_id, video=file_id, caption=caption)
 
-    results = await asyncio.gather(*(deliver(admin_id) for admin_id in ADMIN_IDS), return_exceptions=True)
+    results = await asyncio.gather(*(deliver(chat_id) for chat_id in NOTIFY_IDS), return_exceptions=True)
     delivered = sum(not isinstance(result, Exception) for result in results)
-    for admin_id, result in zip(ADMIN_IDS, results):
+    for admin_id, result in zip(NOTIFY_IDS, results):
         if isinstance(result, Exception):
             logging.error("Failed to deliver %s to admin %s: %r", ticket, admin_id, result)
 
     if delivered == 0:
         await update.message.reply_text(
             f"Murojaatingiz ro'yxatga olindi: {ticket}, ammo mas'ullarga yuborishda texnik xatolik yuz berdi. Iltimos, TTB bilan telefon orqali bog'laning.",
-            reply_markup=MAIN_MENU)
+            reply_markup=main_menu_for(update.effective_user.id))
     else:
         # Deliberately do not disclose the number of recipient accounts to the applicant.
         await update.message.reply_text(
             f"✅ Murojaatingiz mas'ul xodimlarga yetkazildi va ro'yxatga olindi.\n\n🆔 Murojaat raqami: {ticket}\n"
             "Murojaat holatini istalgan vaqtda bot menyusidan tekshirishingiz mumkin.",
-            reply_markup=MAIN_MENU)
+            reply_markup=main_menu_for(update.effective_user.id))
     context.user_data.clear()
     return ConversationHandler.END
 
@@ -213,16 +277,16 @@ async def status_lookup(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ticket = update.message.text.strip().upper()
     context.user_data.pop('awaiting_ticket', None)
     if not re.fullmatch(r"TTB-\d{8}-\d{6}-\d{4}", ticket):
-        await update.message.reply_text("ID formati noto'g'ri. Masalan: TTB-20261126-163000-1234", reply_markup=MAIN_MENU)
+        await update.message.reply_text("ID formati noto'g'ri. Masalan: TTB-20261126-163000-1234", reply_markup=main_menu_for(update.effective_user.id))
         return
     record = get_complaint(ticket)
     if not record or record[1] != update.effective_user.id:
-        await update.message.reply_text("Bu ID bo'yicha murojaat topilmadi. ID raqamini tekshirib qayta urinib ko'ring.", reply_markup=MAIN_MENU)
+        await update.message.reply_text("Bu ID bo'yicha murojaat topilmadi. ID raqamini tekshirib qayta urinib ko'ring.", reply_markup=main_menu_for(update.effective_user.id))
         return
     _, _, status_value, created_at, updated_at = record
     await update.message.reply_text(
         f"🔎 Murojaat holati\n\n🆔 {ticket}\n📌 Holati: {status_value}\n🕒 Qabul qilingan: {created_at}\n🔄 Oxirgi yangilanish: {updated_at}",
-        reply_markup=MAIN_MENU)
+        reply_markup=main_menu_for(update.effective_user.id))
 
 
 async def set_in_progress(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -262,23 +326,57 @@ async def notify_owner(context, ticket, new_status):
             logging.warning("Could not notify applicant for %s: %r", ticket, exc)
 
 
+async def statistics(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in STATS_IDS:
+        await update.message.reply_text("Bu bo'limdan foydalanish uchun ruxsat yo'q.")
+        return
+    total, statuses, categories, _ = get_statistics()
+    lines = [
+        "📊 MUROJAATLAR STATISTIKASI",
+        "",
+        f"📌 Jami murojaatlar: {total}",
+        f"🆕 Qabul qilingan: {statuses.get('Qabul qilindi', 0)}",
+        f"⏳ Jarayonda: {statuses.get('Jarayonda', 0)}",
+        f"✅ Hal etilgan: {statuses.get('Hal etildi', 0)}",
+        "",
+        "📂 Yo'nalishlar kesimida:"
+    ]
+    if categories:
+        lines.extend(f"• {category}: {count}" for category, count in categories)
+    else:
+        lines.append("Hozircha murojaatlar mavjud emas.")
+    await update.message.reply_text("\n".join(lines), reply_markup=main_menu_for(update.effective_user.id))
+
+
+async def excel_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in STATS_IDS:
+        await update.message.reply_text("Bu bo'limdan foydalanish uchun ruxsat yo'q.")
+        return
+    file_obj = build_excel_report()
+    file_obj.name = f"TTB_murojaatlar_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx"
+    await update.message.reply_document(document=file_obj, caption="📊 TTB murojaatlari bo'yicha Excel hisoboti.",
+                                        reply_markup=main_menu_for(update.effective_user.id))
+
+
 async def contact(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "☎️ TTB bilan bog'lanish\n\n"
         f"📍 Manzil: {ADDRESS}\n\n"
         "📞 Telefon raqamlari:\n" + "\n".join(PHONES),
-        reply_markup=MAIN_MENU)
+        reply_markup=main_menu_for(update.effective_user.id))
 
 
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.clear()
-    await update.message.reply_text("Jarayon bekor qilindi.", reply_markup=MAIN_MENU)
+    await update.message.reply_text("Jarayon bekor qilindi.", reply_markup=main_menu_for(update.effective_user.id))
     return ConversationHandler.END
 
 
 def main():
     if not TOKEN or not ADMIN_IDS:
         raise RuntimeError("BOT_TOKEN va ADMIN_CHAT_IDS environment variables kiritilishi shart")
+    if len(ADMIN_IDS) != 1 or ADMIN_IDS[0] != 5183129765:
+        raise RuntimeError("ADMIN_CHAT_IDS faqat 5183129765 bo'lishi kerak")
     db_connect().close()
     app = Application.builder().token(TOKEN).build()
     conv = ConversationHandler(
@@ -297,9 +395,13 @@ def main():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("jarayonda", set_in_progress))
     app.add_handler(CommandHandler("haletildi", set_resolved))
+    app.add_handler(CommandHandler("statistika", statistics))
+    app.add_handler(CommandHandler("excel", excel_report))
     app.add_handler(conv)
     app.add_handler(MessageHandler(filters.Regex("^🔎 Murojaat holatini tekshirish$"), status_menu))
     app.add_handler(MessageHandler(filters.Regex("^☎️ Bog'lanish$"), contact))
+    app.add_handler(MessageHandler(filters.Regex("^📊 Statistika$"), statistics))
+    app.add_handler(MessageHandler(filters.Regex("^📥 Excel hisobot$"), excel_report))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, status_lookup))
     app.run_polling()
 
