@@ -1,2 +1,2 @@
-python-telegram-bot
-python-dotenv
+python-telegram-bot>=20,<23
+openpyxl>=3.1,<4
