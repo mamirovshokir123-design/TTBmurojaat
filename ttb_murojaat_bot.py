@@ -14,11 +14,11 @@ from telegram.ext import (Application, CommandHandler, MessageHandler, CallbackQ
 
 
 # Railway Variables:
-# BOT_TOKEN=9085547431:AAFJTeyX_dnM6WVzVbF3fGFyaAg4S0Ic9mU (secret; never share)
+# BOT_TOKEN=... (secret; never share)
 # ADMIN_CHAT_IDS=5183129765
 # STATS_CHAT_IDS=33001188,1164842587,393545535,685678037,5183129765
-# NOTIFY_CHAT_IDS=33001188,1164842587,393545535,685678037,5183129765
-# REVIEWER_CHAT_IDS=33001188,1164842587,393545535,685678037
+# NOTIFY_CHAT_IDS=5183129765
+# REVIEWER_CHAT_IDS=33001188,1164842587,393545535,685678037,5183129765
 
 TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 def parse_ids(var, default=""):
@@ -39,6 +39,8 @@ PHONES = ["+998 55 452 72 92", "+998 90 926 30 37", "+998 94 460 08 08"]
 
 def main_menu_for(user_id):
     rows = [["✍️ Murojaat yuborish"], ["🔎 Murojaat holatini tekshirish"], ["☎️ Bog'lanish"]]
+    if user_id in ADMIN_IDS or user_id in REVIEWER_IDS:
+        rows.append(["📬 Murojaatlar"])
     if user_id in STATS_IDS:
         rows.append(["📊 Statistika", "📥 Excel hisobot"])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
@@ -85,6 +87,20 @@ def save_complaint(ticket, owner_id, d):
 def get_complaint(ticket):
     with db_connect() as conn:
         return conn.execute("SELECT ticket,owner_id,status,created_at,updated_at,review_comment,reviewer_id,reviewed_at,reply_file_id,reply_file_type FROM complaints WHERE ticket=?", (ticket,)).fetchone()
+
+
+def get_full_complaint(ticket):
+    with db_connect() as conn:
+        return conn.execute("SELECT ticket,owner_id,name,phone,category,facility,details,status,created_at,updated_at,review_comment,reviewer_id,reviewed_at,reply_file_id,reply_file_type FROM complaints WHERE ticket=?", (ticket,)).fetchone()
+
+
+def get_complaint_page(page=0, page_size=8):
+    offset = max(0, page) * page_size
+    with db_connect() as conn:
+        total = conn.execute("SELECT COUNT(*) FROM complaints").fetchone()[0]
+        rows = conn.execute("SELECT ticket,status,created_at,name,category FROM complaints ORDER BY created_at DESC LIMIT ? OFFSET ?", (page_size, offset)).fetchall()
+    return total, rows
+
 
 
 def update_complaint_status(ticket, new_status):
@@ -247,6 +263,78 @@ async def notify_owner(context, ticket, new_status):
         except Exception as exc: logging.warning("Owner notification failed: %r", exc)
 
 
+def staff_allowed(user_id):
+    return user_id in ADMIN_IDS or user_id in REVIEWER_IDS
+
+
+
+async def complaints_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not staff_allowed(update.effective_user.id):
+        await update.message.reply_text("Bu bo'lim faqat admin va mas'ul xodimlar uchun.")
+        return
+    await show_complaints_page(update, context, 0)
+
+
+
+async def show_complaints_page(update, context, page=0, via_callback=False):
+    total, rows = get_complaint_page(page)
+    if not rows:
+        text = "📬 Murojaatlar ro'yxati\n\nHozircha murojaatlar mavjud emas."
+        markup = InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Yangilash", callback_data="complaints:0")]])
+    else:
+        buttons = []
+        for ticket, status, created, name, category in rows:
+            buttons.append([InlineKeyboardButton(f"{ticket[-14:]} | {status}", callback_data=f"complaint:{ticket}")])
+        nav = []
+        if page > 0: nav.append(InlineKeyboardButton("⬅️ Oldingi", callback_data=f"complaints:{page-1}"))
+        if (page + 1) * 8 < total: nav.append(InlineKeyboardButton("Keyingi ➡️", callback_data=f"complaints:{page+1}"))
+        if nav: buttons.append(nav)
+        buttons.append([InlineKeyboardButton("🔄 Yangilash", callback_data=f"complaints:{page}")])
+        text = f"📬 MUROJAATLAR RO'YXATI\nJami: {total} ta | Sahifa: {page+1}\n\nMurojaatni ochish uchun tugmani tanlang:"
+        markup = InlineKeyboardMarkup(buttons)
+    if via_callback: await update.callback_query.message.edit_text(text, reply_markup=markup)
+    else: await update.message.reply_text(text, reply_markup=markup)
+
+
+
+async def complaints_page_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query; await q.answer()
+    if not staff_allowed(q.from_user.id):
+        await q.answer("Ruxsat yo'q.", show_alert=True); return
+    await show_complaints_page(update, context, int(q.data.split(":", 1)[1]), via_callback=True)
+
+
+
+async def complaint_detail_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query; await q.answer()
+    if not staff_allowed(q.from_user.id):
+        await q.answer("Ruxsat yo'q.", show_alert=True); return
+    ticket = q.data.split(":", 1)[1]; r = get_full_complaint(ticket)
+    if not r:
+        await q.message.edit_text("Murojaat topilmadi."); return
+    (ticket, owner_id, name, phone, category, facility, details, status, created, updated, comment, reviewer, reviewed, reply_file_id, reply_file_type) = r
+    text = (f"📄 MUROJAAT\n🆔 {ticket}\n📌 Holati: {status}\n🕒 Kelib tushgan: {created}\n\n"
+            f"👤 F.I.Sh.: {name}\n📞 Telefon: {phone}\n📂 Yo'nalish: {category}\n🏥 Muassasa: {facility}\n\n📝 Mazmuni:\n{details}\n\n🔄 Oxirgi yangilanish: {updated}")
+    file_label = "Bor" if reply_file_id else "Yo'q"
+    if comment: text += f"\n\nMas'ul izohi:\n{comment}\nKo'rib chiqqan ID: {reviewer}\nKo'rib chiqilgan: {reviewed}\nJavob fayli: {file_label}"
+    buttons = []
+    if status != "Ko'rib chiqildi": buttons.append([InlineKeyboardButton("📝 Ko'rib chiqildi / izoh yozish", callback_data=f"review:{ticket}")])
+    if reply_file_id and reply_file_type: buttons.append([InlineKeyboardButton("📎 Javob faylini qayta yuborish", callback_data=f"replyfile:{ticket}")])
+    buttons.append([InlineKeyboardButton("⬅️ Ro'yxatga qaytish", callback_data="complaints:0")])
+    await q.message.edit_text(text, reply_markup=InlineKeyboardMarkup(buttons))
+
+
+
+async def reply_file_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query; await q.answer()
+    if not staff_allowed(q.from_user.id):
+        await q.answer("Ruxsat yo'q.", show_alert=True); return
+    r = get_full_complaint(q.data.split(":", 1)[1])
+    if r and r[13] and r[14]: await send_stored_file(context.bot, q.from_user.id, r[13], r[14], "Javob fayli")
+    else: await q.answer("Fayl mavjud emas.", show_alert=True)
+
+
+
 async def review_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query; await query.answer()
     uid = query.from_user.id
@@ -363,11 +451,15 @@ def main():
     app.add_handler(CommandHandler("statistika", statistics))
     app.add_handler(CommandHandler("excel", excel_report))
     app.add_handler(review_conv)
+    app.add_handler(CallbackQueryHandler(complaints_page_callback, pattern=r"^complaints:\d+$"))
+    app.add_handler(CallbackQueryHandler(complaint_detail_callback, pattern=r"^complaint:TTB-"))
+    app.add_handler(CallbackQueryHandler(reply_file_callback, pattern=r"^replyfile:TTB-"))
     app.add_handler(intake_conv)
     app.add_handler(MessageHandler(filters.Regex("^🔎 Murojaat holatini tekshirish$"), status_menu))
     app.add_handler(MessageHandler(filters.Regex("^☎️ Bog'lanish$"), contact))
     app.add_handler(MessageHandler(filters.Regex("^📊 Statistika$"), statistics))
     app.add_handler(MessageHandler(filters.Regex("^📥 Excel hisobot$"), excel_report))
+    app.add_handler(MessageHandler(filters.Regex("^📬 Murojaatlar$"), complaints_menu))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, status_lookup))
     app.run_polling()
 
